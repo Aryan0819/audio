@@ -7,6 +7,9 @@ from google.genai import types
 
 from app.audio_utils import ensure_wav_bytes
 
+SUMMARY_MODEL = "gemini-3.5-flash-lite"
+TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
+
 
 def _get_client(api_key: Optional[str] = None) -> genai.Client:
     resolved_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
@@ -58,10 +61,12 @@ def summarize_images_in_hindi(
         )
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=SUMMARY_MODEL,
         contents=[
-            *(types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
-              for image_bytes, mime_type in images),
+            *(
+                types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+                for image_bytes, mime_type in images
+            ),
             prompt,
         ],
     )
@@ -83,34 +88,47 @@ def synthesize_hindi_wav(
         raise ValueError("Hindi summary text cannot be empty.")
 
     client = _get_client(api_key)
+    last_error: Optional[Exception] = None
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash-preview-tts",
-        contents=[f"इस हिंदी पाठ को स्पष्ट और स्वाभाविक हिंदी उच्चारण में पढ़ें: {cleaned}"],
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=voice_name
-                    )
-                )
-            ),
-        ),
-    )
+    for model_name in TTS_MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[cleaned],
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                voice_name=voice_name
+                            )
+                        )
+                    ),
+                ),
+            )
 
-    candidates = response.candidates or []
-    for candidate in candidates:
-        content = getattr(candidate, "content", None)
-        parts = getattr(content, "parts", None) or []
-        for part in parts:
-            inline = getattr(part, "inline_data", None)
-            if inline and getattr(inline, "data", None):
-                raw_data = inline.data
-                if isinstance(raw_data, str):
-                    audio_bytes = base64.b64decode(raw_data)
-                else:
-                    audio_bytes = bytes(raw_data)
-                return ensure_wav_bytes(audio_bytes, getattr(inline, "mime_type", ""))
+            candidates = response.candidates or []
+            for candidate in candidates:
+                content = getattr(candidate, "content", None)
+                parts = getattr(content, "parts", None) or []
+                for part in parts:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        raw_data = inline.data
+                        audio_bytes = (
+                            base64.b64decode(raw_data)
+                            if isinstance(raw_data, str)
+                            else bytes(raw_data)
+                        )
+                        return ensure_wav_bytes(
+                            audio_bytes, getattr(inline, "mime_type", "")
+                        )
+        except Exception as exc:
+            last_error = exc
+            if "404" in str(exc) or "NOT_FOUND" in str(exc):
+                continue
+            raise
 
+    if last_error is not None:
+        raise last_error
     raise RuntimeError("Gemini TTS did not return any audio data.")
