@@ -1,0 +1,1 @@
+"""ChitraVani Streamlit application package."""
