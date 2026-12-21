@@ -1,4 +1,5 @@
 import base64
+import io
 import os
 from typing import Optional, Sequence, Tuple
 
@@ -11,11 +12,19 @@ SUMMARY_MODEL = "gemini-3.5-flash-lite"
 TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
 
 
-def _get_client(api_key: Optional[str] = None) -> genai.Client:
+def _get_client(
+    api_key: Optional[str] = None,
+    api_version: Optional[str] = None,
+) -> genai.Client:
     resolved_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
     if not resolved_key:
         raise RuntimeError(
             "GEMINI_API_KEY is missing. Add it to Streamlit Secrets or your local .env file."
+        )
+    if api_version:
+        return genai.Client(
+            api_key=resolved_key,
+            http_options={"api_version": api_version},
         )
     return genai.Client(api_key=resolved_key)
 
@@ -82,19 +91,20 @@ def synthesize_hindi_wav(
     voice_name: str = "Kore",
     api_key: Optional[str] = None,
 ) -> bytes:
-    """Convert Hindi text into downloadable WAV audio bytes using Gemini TTS."""
+    """Convert Hindi text into downloadable audio bytes."""
     cleaned = (hindi_text or "").strip()
     if not cleaned:
         raise ValueError("Hindi summary text cannot be empty.")
 
-    client = _get_client(api_key)
-    last_error: Optional[Exception] = None
+    client_v1beta = _get_client(api_key=api_key, api_version="v1beta")
+    errors: list[str] = []
 
+    # 1. Try generate_content on v1beta with AUDIO modality + speech_config
     for model_name in TTS_MODELS:
         try:
-            response = client.models.generate_content(
+            response = client_v1beta.models.generate_content(
                 model=model_name,
-                contents=[cleaned],
+                contents=[f"इस हिंदी पाठ को स्पष्ट और स्वाभाविक हिंदी उच्चारण में पढ़ें: {cleaned}"],
                 config=types.GenerateContentConfig(
                     response_modalities=["AUDIO"],
                     speech_config=types.SpeechConfig(
@@ -106,12 +116,9 @@ def synthesize_hindi_wav(
                     ),
                 ),
             )
-
-            candidates = response.candidates or []
-            for candidate in candidates:
+            for candidate in response.candidates or []:
                 content = getattr(candidate, "content", None)
-                parts = getattr(content, "parts", None) or []
-                for part in parts:
+                for part in getattr(content, "parts", None) or []:
                     inline = getattr(part, "inline_data", None)
                     if inline and getattr(inline, "data", None):
                         raw_data = inline.data
@@ -124,11 +131,41 @@ def synthesize_hindi_wav(
                             audio_bytes, getattr(inline, "mime_type", "")
                         )
         except Exception as exc:
-            last_error = exc
-            if "404" in str(exc) or "NOT_FOUND" in str(exc):
-                continue
-            raise
+            errors.append(f"generate_content({model_name}): {exc}")
 
-    if last_error is not None:
-        raise last_error
-    raise RuntimeError("Gemini TTS did not return any audio data.")
+    # 2. Try Interactions API on v1beta
+    for model_name in TTS_MODELS:
+        try:
+            interaction = client_v1beta.interactions.create(
+                model=model_name,
+                input=cleaned,
+                response_format={"type": "audio"},
+                generation_config={"speech_config": [{"voice": voice_name}]},
+            )
+            for step in getattr(interaction, "steps", None) or []:
+                content = getattr(step, "content", None)
+                if isinstance(content, dict) and content.get("type") == "audio":
+                    raw_data = content.get("data")
+                    if raw_data:
+                        audio_bytes = (
+                            base64.b64decode(raw_data)
+                            if isinstance(raw_data, str)
+                            else bytes(raw_data)
+                        )
+                        return ensure_wav_bytes(
+                            audio_bytes, content.get("mime_type", "")
+                        )
+        except Exception as exc:
+            errors.append(f"interactions({model_name}): {exc}")
+
+    # 3. Fallback to gTTS (MP3) if installed in requirements.txt
+    try:
+        from gtts import gTTS
+
+        buf = io.BytesIO()
+        gTTS(text=cleaned, lang="hi").write_to_fp(buf)
+        return buf.getvalue()
+    except Exception as exc:
+        errors.append(f"gTTS: {exc}")
+
+    raise RuntimeError("TTS failed -> " + " | ".join(errors))
