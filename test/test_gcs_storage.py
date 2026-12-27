@@ -5,6 +5,7 @@ from app.gcs_storage import (
     create_upload_ticket,
     normalize_upload_content_type,
     parse_service_account_info,
+    parse_server_fallback_payload,
     verify_upload_pin,
 )
 
@@ -41,6 +42,12 @@ class GCSUploadTests(unittest.TestCase):
             "image/png",
         )
 
+    def test_normalizes_octet_stream_pdf_from_filename(self):
+        self.assertEqual(
+            normalize_upload_content_type("scan.pdf", "application/octet-stream"),
+            "application/pdf",
+        )
+
     def test_rejects_unsupported_types(self):
         with self.assertRaises(ValueError):
             normalize_upload_content_type("archive.zip", "application/zip")
@@ -60,6 +67,33 @@ class GCSUploadTests(unittest.TestCase):
             ),
             {"type": "service_account", "project_id": "test-project"},
         )
+
+    def test_parses_server_fallback_bytes_and_diagnostics(self):
+        metadata = {
+            "request_id": "request-1",
+            "upload_id": "upload-1",
+            "error_name": "TypeError",
+            "status": 0,
+            "online": True,
+        }
+        payload = (
+            b'{"request_id":"request-1","upload_id":"upload-1",'
+            b'"error_name":"TypeError","status":0,"online":true}\n%PDF-1.7'
+        )
+
+        request_id, upload_id, diagnostic, file_bytes = parse_server_fallback_payload(
+            payload
+        )
+
+        self.assertEqual((request_id, upload_id), ("request-1", "upload-1"))
+        self.assertEqual(diagnostic, metadata)
+        self.assertEqual(file_bytes, b"%PDF-1.7")
+
+    def test_rejects_fallback_payload_without_matching_upload_ids(self):
+        with self.assertRaisesRegex(ValueError, "verify"):
+            parse_server_fallback_payload(
+                b'{"request_id":[]}' + b"\n" + b"%PDF-1.7"
+            )
 
     def test_signed_post_policy_limits_size_and_sanitizes_filename(self):
         bucket = FakeBucket()

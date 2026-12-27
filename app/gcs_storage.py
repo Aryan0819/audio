@@ -113,13 +113,41 @@ def normalize_upload_content_type(name: str, declared_type: str) -> str:
         else None
     )
 
+    if normalized_type in {"application/pdf", "application/x-pdf"}:
+        return "application/pdf"
+    if extension_type == "application/pdf":
+        return "application/pdf"
     if normalized_type in ALLOWED_CONTENT_TYPES:
-        if extension_type == "application/pdf" or normalized_type == "application/pdf":
-            return "application/pdf"
         return normalized_type
     if extension_type:
         return extension_type
     raise ValueError("Choose a PDF, PNG, JPG, JPEG, or WEBP file.")
+
+
+def parse_server_fallback_payload(
+    payload: bytes,
+) -> Tuple[str, str, dict[str, Any], bytes]:
+    header, separator, file_bytes = payload.partition(b"\n")
+    if not separator or not file_bytes or len(header) > 2048:
+        raise ValueError("Could not read the fallback upload payload.")
+    try:
+        metadata = json.loads(header.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Could not verify the fallback upload request.") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("Could not verify the fallback upload request.")
+    request_id = metadata.get("request_id")
+    upload_id = metadata.get("upload_id")
+    if (
+        not isinstance(request_id, str)
+        or not isinstance(upload_id, str)
+        or not request_id
+        or not upload_id
+        or len(request_id) > 100
+        or len(upload_id) > 100
+    ):
+        raise ValueError("Could not verify the fallback upload request.")
+    return request_id, upload_id, metadata, file_bytes
 
 
 def create_upload_ticket(
@@ -163,6 +191,47 @@ def create_upload_ticket(
         "url": policy["url"],
         "fields": policy["fields"],
     }
+
+
+def upload_server_fallback(
+    bucket: Any,
+    ticket: Mapping[str, Any],
+    data: bytes,
+) -> dict[str, Any]:
+    from google.api_core.exceptions import GoogleAPIError
+
+    if not data or len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError("The fallback file must be between 1 byte and 20 MB.")
+
+    mime_type = get_upload_mime_type(
+        ticket["name"],
+        ticket["content_type"],
+        data,
+    )
+    if mime_type == "application/pdf" and not has_pdf_header(data):
+        raise ValueError("The selected file does not contain a valid PDF header.")
+    if mime_type not in ALLOWED_CONTENT_TYPES:
+        raise ValueError("The uploaded file type is not supported.")
+
+    object_name = (
+        f"temporary/{uuid4().hex}/server-fallback/{ticket['name']}"
+    )
+    blob = bucket.blob(object_name)
+    try:
+        blob.upload_from_string(
+            data,
+            content_type=mime_type,
+            if_generation_match=0,
+        )
+    except GoogleAPIError as exc:
+        raise GCSOperationError(
+            "The server could not forward the file to Cloud Storage."
+        ) from exc
+
+    fallback_ticket = dict(ticket)
+    fallback_ticket["object_name"] = object_name
+    fallback_ticket["content_type"] = mime_type
+    return fallback_ticket
 
 
 def download_and_delete_upload(

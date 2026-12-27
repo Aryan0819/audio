@@ -13,11 +13,13 @@ def render_gcs_upload(
     ticket: Optional[dict[str, Any]],
     disabled: bool,
     status: str,
+    resolved_upload_id: Optional[str],
 ) -> Any:
     return _component(
         ticket=ticket,
         disabled=disabled,
         status=status,
+        resolved_upload_id=resolved_upload_id,
         key="gcs_direct_upload",
         default=None,
     )

@@ -61,6 +61,7 @@
       let selectedFile = null;
       let requestId = null;
       let activeUploadId = null;
+      let selectedContentType = "";
       let disabled = false;
 
       function sendValue(value) {
@@ -70,6 +71,18 @@
             type: "streamlit:setComponentValue",
             value,
             dataType: "json",
+          },
+          "*"
+        );
+      }
+
+      function sendBytes(value) {
+        window.parent.postMessage(
+          {
+            isStreamlitMessage: true,
+            type: "streamlit:setComponentValue",
+            value: new Uint8Array(value),
+            dataType: "bytes",
           },
           "*"
         );
@@ -101,6 +114,7 @@
         fileInput.disabled = true;
         setStatus("Uploading directly to secure cloud storage...");
 
+        let responseStatus = 0;
         try {
           const form = new FormData();
           for (const [name, value] of Object.entries(ticket.fields)) {
@@ -112,6 +126,7 @@
             method: "POST",
             body: form,
           });
+          responseStatus = response.status;
           if (!response.ok) {
             throw new Error(`Cloud storage returned HTTP ${response.status}.`);
           }
@@ -122,23 +137,49 @@
             request_id: ticket.request_id,
             upload_id: ticket.upload_id,
           });
-          selectedFile = null;
-          requestId = null;
-          activeUploadId = null;
-          fileInput.value = "";
-          setStatus("Upload complete.");
+          setStatus("Upload sent; verifying the file...");
         } catch (error) {
-          sendValue({
-            action: "upload_failed",
-            event_id: createId(),
-            request_id: ticket.request_id,
-            upload_id: ticket.upload_id,
-            message: String(error.message || error).slice(0, 300),
-          });
-          activeUploadId = null;
-          uploadButton.disabled = disabled;
-          fileInput.disabled = disabled;
-          setStatus(`Upload failed: ${String(error.message || error).slice(0, 300)}`);
+          setStatus("Direct upload failed; trying the secure server fallback...");
+
+          try {
+            const fileBytes = await file.arrayBuffer();
+            const header = new TextEncoder().encode(
+              `${JSON.stringify({
+                request_id: ticket.request_id,
+                upload_id: ticket.upload_id,
+                error_name: String(error.name || "Error").slice(0, 100),
+                message: String(error.message || error).slice(0, 300),
+                status: responseStatus,
+                online: navigator.onLine,
+              })}\n`
+            );
+            const fallbackPayload = new Uint8Array(
+              header.byteLength + fileBytes.byteLength
+            );
+            fallbackPayload.set(header);
+            fallbackPayload.set(new Uint8Array(fileBytes), header.byteLength);
+            sendBytes(fallbackPayload);
+            setStatus("Sending the file through the app's secure connection...");
+          } catch (fallbackError) {
+            sendValue({
+              action: "upload_failed",
+              event_id: createId(),
+              request_id: ticket.request_id,
+              upload_id: ticket.upload_id,
+              message: String(
+                fallbackError.message || fallbackError
+              ).slice(0, 300),
+              direct_error_name: String(error.name || "Error").slice(0, 100),
+              direct_error_message: String(error.message || error).slice(0, 300),
+              direct_status: responseStatus,
+              online: navigator.onLine,
+            });
+            setStatus(
+              `Server fallback failed: ${String(
+                fallbackError.message || fallbackError
+              ).slice(0, 300)}`
+            );
+          }
         }
       }
 
@@ -146,7 +187,53 @@
         selectedFile = fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
         requestId = null;
         activeUploadId = null;
-        setStatus(selectedFile ? `${selectedFile.name} selected.` : "");
+        selectedContentType = selectedFile ? selectedFile.type : "";
+        if (!selectedFile) {
+          uploadButton.disabled = disabled;
+          setStatus("");
+          return;
+        }
+
+        const needsPdfSniff =
+          !selectedContentType ||
+          selectedContentType === "application/octet-stream" ||
+          selectedContentType === "application/x-pdf";
+        if (needsPdfSniff) {
+          const file = selectedFile;
+          uploadButton.disabled = true;
+          file
+            .slice(0, 1024)
+            .arrayBuffer()
+            .then((buffer) => {
+              const header = new TextDecoder().decode(buffer);
+              if (
+                selectedFile === file &&
+                (file.name.toLowerCase().endsWith(".pdf") ||
+                  header.includes("%PDF-"))
+              ) {
+                selectedContentType = "application/pdf";
+              }
+              if (selectedFile !== file) {
+                return;
+              }
+              uploadButton.disabled = disabled;
+              setStatus(`${file.name} selected.`);
+            })
+            .catch((error) => {
+              if (selectedFile !== file) {
+                return;
+              }
+              uploadButton.disabled = disabled;
+              setStatus(
+                `Could not inspect the file: ${String(
+                  error.message || error
+                ).slice(0, 200)}`
+              );
+            });
+        } else {
+          uploadButton.disabled = disabled;
+          setStatus(`${selectedFile.name} selected.`);
+        }
       });
 
       uploadButton.addEventListener("click", () => {
@@ -165,7 +252,7 @@
           event_id: createId(),
           request_id: requestId,
           name: selectedFile.name,
-          content_type: selectedFile.type,
+          content_type: selectedContentType,
           size: selectedFile.size,
         });
       });
@@ -177,7 +264,16 @@
         if (event.data.type === "streamlit:render") {
           const args = event.data.args || {};
           disabled = Boolean(args.disabled);
-          fileInput.disabled = disabled;
+          if (
+            args.resolved_upload_id &&
+            args.resolved_upload_id === activeUploadId
+          ) {
+            selectedFile = null;
+            requestId = null;
+            activeUploadId = null;
+            fileInput.value = "";
+          }
+          fileInput.disabled = disabled || Boolean(activeUploadId);
           uploadButton.disabled = disabled || Boolean(activeUploadId);
           const ticket = args.ticket;
 

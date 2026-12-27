@@ -1,5 +1,6 @@
 import hashlib
 import io
+import logging
 import os
 from typing import Any
 
@@ -16,12 +17,16 @@ from app.gcs_storage import (
     download_and_delete_upload,
     get_gcs_bucket,
     get_upload_pin,
+    parse_server_fallback_payload,
+    upload_server_fallback,
     verify_upload_pin,
 )
 from app.gcs_upload import render_gcs_upload
 from app.upload_utils import get_upload_mime_type, has_pdf_header
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 st.set_page_config(
     page_title="ChitraVani — Hindi Image Summary & Audio",
@@ -52,9 +57,90 @@ def init_state() -> None:
     st.session_state.setdefault("gcs_upload_ticket", None)
     st.session_state.setdefault("gcs_upload_status", "")
     st.session_state.setdefault("last_gcs_upload_event_id", None)
+    st.session_state.setdefault("gcs_upload_resolved_id", None)
+    st.session_state.setdefault("last_gcs_fallback_upload_id", None)
+
+
+def handle_gcs_server_fallback(payload: bytes, bucket: Any) -> None:
+    try:
+        request_id, upload_id, diagnostic, file_bytes = (
+            parse_server_fallback_payload(payload)
+        )
+    except ValueError as exc:
+        ticket = st.session_state["gcs_upload_ticket"]
+        if ticket is not None:
+            st.session_state["gcs_upload_resolved_id"] = ticket["upload_id"]
+            st.session_state["gcs_upload_ticket"] = None
+        st.session_state["gcs_upload_status"] = str(exc)
+        st.error(str(exc))
+        st.rerun()
+
+    if upload_id == st.session_state["last_gcs_fallback_upload_id"]:
+        return
+    st.session_state["last_gcs_fallback_upload_id"] = upload_id
+
+    error_name = str(diagnostic.get("error_name", "Error"))[:100].replace(
+        "\r", " "
+    ).replace("\n", " ")
+    error_message = str(diagnostic.get("message", ""))[:300].replace(
+        "\r", " "
+    ).replace("\n", " ")
+    status_code = diagnostic.get("status", 0)
+    if isinstance(status_code, bool) or not isinstance(status_code, int):
+        status_code = 0
+    online = bool(diagnostic.get("online", False))
+    logger.warning(
+        "Direct GCS upload failed; trying server fallback "
+        "(error=%s, status=%s, online=%s, detail=%s)",
+        error_name,
+        status_code,
+        online,
+        error_message,
+    )
+
+    ticket = st.session_state["gcs_upload_ticket"]
+    if (
+        ticket is None
+        or request_id != ticket["request_id"]
+        or upload_id != ticket["upload_id"]
+    ):
+        st.session_state["gcs_upload_status"] = (
+            "Upload expired. Please select the file again."
+        )
+        if ticket is not None:
+            st.session_state["gcs_upload_resolved_id"] = ticket["upload_id"]
+            st.session_state["gcs_upload_ticket"] = None
+        st.rerun()
+
+    try:
+        fallback_ticket = upload_server_fallback(bucket, ticket, file_bytes)
+        data, mime_type = download_and_delete_upload(bucket, fallback_ticket)
+    except (GCSOperationError, ValueError) as exc:
+        st.session_state["gcs_upload_ticket"] = None
+        st.session_state["gcs_upload_resolved_id"] = upload_id
+        st.session_state["gcs_upload_status"] = str(exc)
+        st.error(str(exc))
+        st.rerun()
+
+    st.session_state["gcs_uploaded_files"].append(
+        {
+            "name": ticket["name"],
+            "data": data,
+            "mime_type": mime_type,
+        }
+    )
+    st.session_state["gcs_upload_ticket"] = None
+    st.session_state["gcs_upload_resolved_id"] = upload_id
+    st.session_state["gcs_upload_status"] = (
+        f"Uploaded {ticket['name']} successfully using server fallback."
+    )
+    st.rerun()
 
 
 def handle_gcs_upload_event(upload_event: Any, bucket: Any, item_count: int) -> None:
+    if isinstance(upload_event, (bytes, bytearray, memoryview)):
+        handle_gcs_server_fallback(bytes(upload_event), bucket)
+        return
     if not isinstance(upload_event, dict):
         return
     event_id = upload_event.get("event_id")
@@ -101,6 +187,7 @@ def handle_gcs_upload_event(upload_event: Any, bucket: Any, item_count: int) -> 
             data, mime_type = download_and_delete_upload(bucket, ticket)
         except (GCSOperationError, ValueError) as exc:
             st.session_state["gcs_upload_ticket"] = None
+            st.session_state["gcs_upload_resolved_id"] = ticket["upload_id"]
             st.session_state["gcs_upload_status"] = str(exc)
             st.error(str(exc))
             st.rerun()
@@ -112,6 +199,7 @@ def handle_gcs_upload_event(upload_event: Any, bucket: Any, item_count: int) -> 
             }
         )
         st.session_state["gcs_upload_ticket"] = None
+        st.session_state["gcs_upload_resolved_id"] = ticket["upload_id"]
         st.session_state["gcs_upload_status"] = (
             f"Uploaded {ticket['name']} successfully."
         )
@@ -125,9 +213,27 @@ def handle_gcs_upload_event(upload_event: Any, bucket: Any, item_count: int) -> 
             and upload_event.get("upload_id") == ticket["upload_id"]
         ):
             st.session_state["gcs_upload_ticket"] = None
+            st.session_state["gcs_upload_resolved_id"] = ticket["upload_id"]
         message = str(upload_event.get("message", ""))[:300]
+        direct_error_name = str(upload_event.get("direct_error_name", ""))
+        direct_error_message = str(
+            upload_event.get("direct_error_message", "")
+        )[:300]
+        direct_status = upload_event.get("direct_status", 0)
+        if isinstance(direct_status, bool) or not isinstance(direct_status, int):
+            direct_status = 0
+        logger.error(
+            "Direct and server upload failed "
+            "(error=%s, status=%s, online=%s, detail=%s, fallback=%s)",
+            direct_error_name[:100],
+            direct_status,
+            bool(upload_event.get("online", False)),
+            direct_error_message.replace("\r", " ").replace("\n", " "),
+            message.replace("\r", " ").replace("\n", " "),
+        )
         st.session_state["gcs_upload_status"] = (
-            f"Direct upload failed: {message or 'check the connection and bucket CORS settings.'}"
+            "Upload failed after the secure server fallback: "
+            f"{message or 'check the connection and bucket CORS settings.'}"
         )
         st.rerun()
 
@@ -200,6 +306,9 @@ def main() -> None:
                     ticket=st.session_state["gcs_upload_ticket"],
                     disabled=current_item_count >= MAX_UPLOAD_ITEMS,
                     status=st.session_state["gcs_upload_status"],
+                    resolved_upload_id=st.session_state[
+                        "gcs_upload_resolved_id"
+                    ],
                 )
                 handle_gcs_upload_event(
                     upload_event,

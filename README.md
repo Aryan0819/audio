@@ -59,5 +59,8 @@ which can work around networks that interrupt Streamlit's upload request.
    rule cleans up uploads abandoned before processing.
 
 The app limits direct uploads to 20 MB per file and deletes successfully
-processed objects. Cloud Storage charges may apply. The standard uploader
-remains available as a fallback.
+processed objects. If the browser cannot reach Cloud Storage directly, it
+automatically forwards the file through the app's secured connection to the
+same private bucket. The app records the browser error name, status, online
+state, and a shortened diagnostic message in its logs. Cloud Storage charges
+may apply. The standard uploader remains available as well.
