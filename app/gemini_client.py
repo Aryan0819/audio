@@ -8,11 +8,19 @@ from google.genai import types
 from app.audio_utils import ensure_wav_bytes
 
 
-def _get_client(api_key: Optional[str] = None) -> genai.Client:
+def _get_client(
+    api_key: Optional[str] = None,
+    api_version: Optional[str] = None,
+) -> genai.Client:
     resolved_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
     if not resolved_key:
         raise RuntimeError(
             "GEMINI_API_KEY is missing. Add it to Streamlit Secrets or your local .env file."
+        )
+    if api_version:
+        return genai.Client(
+            api_key=resolved_key,
+            http_options=types.HttpOptions(api_version=api_version),
         )
     return genai.Client(api_key=resolved_key)
 
@@ -127,7 +135,7 @@ def synthesize_hindi_wav(
     if not cleaned:
         raise ValueError("Hindi summary text cannot be empty.")
 
-    client = _get_client(api_key)
+    client = _get_client(api_key, api_version="v1beta")
 
     response = client.models.generate_content(
         model="gemini-2.5-flash-preview-tts",
