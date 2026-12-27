@@ -1,12 +1,24 @@
 import hashlib
 import io
 import os
+from typing import Any
 
 import streamlit as st
 from dotenv import load_dotenv
 from PIL import Image
 
 from app.gemini_client import summarize_documents_in_hindi, synthesize_hindi_wav
+from app.gcs_storage import (
+    GCSConfigurationError,
+    GCSOperationError,
+    MAX_UPLOAD_ITEMS,
+    create_upload_ticket,
+    download_and_delete_upload,
+    get_gcs_bucket,
+    get_upload_pin,
+    verify_upload_pin,
+)
+from app.gcs_upload import render_gcs_upload
 from app.upload_utils import get_upload_mime_type, has_pdf_header
 
 load_dotenv()
@@ -36,6 +48,88 @@ def init_state() -> None:
     st.session_state.setdefault("last_file_sig", None)
     st.session_state.setdefault("camera_pages", [])
     st.session_state.setdefault("camera_widget_key", 0)
+    st.session_state.setdefault("gcs_uploaded_files", [])
+    st.session_state.setdefault("gcs_upload_ticket", None)
+    st.session_state.setdefault("gcs_upload_status", "")
+    st.session_state.setdefault("last_gcs_upload_event_id", None)
+
+
+def handle_gcs_upload_event(upload_event: Any, bucket: Any, item_count: int) -> None:
+    if not isinstance(upload_event, dict):
+        return
+    event_id = upload_event.get("event_id")
+    if not event_id or event_id == st.session_state["last_gcs_upload_event_id"]:
+        return
+
+    st.session_state["last_gcs_upload_event_id"] = event_id
+    action = upload_event.get("action")
+    if action == "request_upload":
+        if item_count >= MAX_UPLOAD_ITEMS:
+            st.session_state["gcs_upload_status"] = (
+                f"You can upload up to {MAX_UPLOAD_ITEMS} items in total."
+            )
+        else:
+            try:
+                ticket = create_upload_ticket(
+                    bucket=bucket,
+                    request_id=upload_event.get("request_id", ""),
+                    name=upload_event.get("name", ""),
+                    declared_type=upload_event.get("content_type", ""),
+                    size=upload_event.get("size", 0),
+                )
+            except ValueError as exc:
+                st.session_state["gcs_upload_status"] = str(exc)
+            else:
+                st.session_state["gcs_upload_ticket"] = ticket
+                st.session_state["gcs_upload_status"] = "Preparing direct upload..."
+        st.rerun()
+
+    if action == "upload_complete":
+        ticket = st.session_state["gcs_upload_ticket"]
+        if (
+            ticket is None
+            or upload_event.get("request_id") != ticket["request_id"]
+            or upload_event.get("upload_id") != ticket["upload_id"]
+        ):
+            st.session_state["gcs_upload_status"] = (
+                "Upload expired. Please select the file again."
+            )
+            st.session_state["gcs_upload_ticket"] = None
+            st.rerun()
+
+        try:
+            data, mime_type = download_and_delete_upload(bucket, ticket)
+        except (GCSOperationError, ValueError) as exc:
+            st.session_state["gcs_upload_ticket"] = None
+            st.session_state["gcs_upload_status"] = str(exc)
+            st.error(str(exc))
+            st.rerun()
+        st.session_state["gcs_uploaded_files"].append(
+            {
+                "name": ticket["name"],
+                "data": data,
+                "mime_type": mime_type,
+            }
+        )
+        st.session_state["gcs_upload_ticket"] = None
+        st.session_state["gcs_upload_status"] = (
+            f"Uploaded {ticket['name']} successfully."
+        )
+        st.rerun()
+
+    if action == "upload_failed":
+        ticket = st.session_state["gcs_upload_ticket"]
+        if (
+            ticket is not None
+            and upload_event.get("request_id") == ticket["request_id"]
+            and upload_event.get("upload_id") == ticket["upload_id"]
+        ):
+            st.session_state["gcs_upload_ticket"] = None
+        message = str(upload_event.get("message", ""))[:300]
+        st.session_state["gcs_upload_status"] = (
+            f"Direct upload failed: {message or 'check the connection and bucket CORS settings.'}"
+        )
+        st.rerun()
 
 
 def main() -> None:
@@ -67,6 +161,7 @@ def main() -> None:
 
     gallery_tab, camera_tab = st.tabs(["Gallery", "Camera"])
     with gallery_tab:
+        st.subheader("Standard upload")
         uploaded_files = st.file_uploader(
             "Choose PDF documents or book-page images",
             type=["pdf", "png", "jpg", "jpeg", "webp"],
@@ -75,23 +170,67 @@ def main() -> None:
             key="gallery_upload",
         )
 
+        st.subheader("Direct mobile upload")
+        st.caption(
+            "Uploads go directly to your private Google Cloud Storage bucket instead "
+            "of through Streamlit."
+        )
+        st.caption("Upload one file at a time; repeat to add up to 10 items.")
+        gcs_bucket = None
+        upload_pin = None
+        try:
+            upload_pin = get_upload_pin(st.secrets)
+            gcs_bucket = get_gcs_bucket(st.secrets)
+        except GCSConfigurationError as exc:
+            st.info(f"Direct upload setup required: {exc}")
+
+        if gcs_bucket is not None:
+            upload_pin_input = st.text_input(
+                "Direct upload PIN",
+                type="password",
+                key="gcs_upload_pin_input",
+            )
+            if upload_pin and verify_upload_pin(upload_pin_input, upload_pin):
+                current_item_count = (
+                    len(uploaded_files)
+                    + len(st.session_state["gcs_uploaded_files"])
+                    + len(st.session_state["camera_pages"])
+                )
+                upload_event = render_gcs_upload(
+                    ticket=st.session_state["gcs_upload_ticket"],
+                    disabled=current_item_count >= MAX_UPLOAD_ITEMS,
+                    status=st.session_state["gcs_upload_status"],
+                )
+                handle_gcs_upload_event(
+                    upload_event,
+                    gcs_bucket,
+                    current_item_count,
+                )
+            else:
+                st.caption("Enter the private upload PIN to enable direct upload.")
+
     with camera_tab:
         camera_page_count = len(st.session_state["camera_pages"])
+        total_item_count = (
+            len(uploaded_files)
+            + len(st.session_state["gcs_uploaded_files"])
+            + camera_page_count
+        )
         camera_capture = st.camera_input(
             "Take a picture of a book page",
             key=f"camera_capture_{st.session_state['camera_widget_key']}",
             help="Allow camera access when your browser asks.",
-            disabled=len(uploaded_files) + camera_page_count >= 10,
+            disabled=total_item_count >= MAX_UPLOAD_ITEMS,
         )
         if camera_capture is not None:
             if st.button(
                 "Add captured page",
                 key=f"add_camera_page_{st.session_state['camera_widget_key']}",
-                disabled=len(uploaded_files) + camera_page_count >= 10,
+                disabled=total_item_count >= MAX_UPLOAD_ITEMS,
             ):
                 st.session_state["camera_pages"].append(
                     {
-                        "name": f"Camera page {camera_page_count + 1}",
+                        "name": f"Camera page {len(st.session_state['camera_pages']) + 1}",
                         "data": camera_capture.getvalue(),
                         "mime_type": camera_capture.type or "image/jpeg",
                     }
@@ -102,6 +241,16 @@ def main() -> None:
     st.caption("Items are summarized in this order: gallery selections, then camera pages.")
 
     page_items = []
+    for index, uploaded_file in enumerate(st.session_state["gcs_uploaded_files"]):
+        page_items.append(
+            {
+                "name": uploaded_file["name"],
+                "data": uploaded_file["data"],
+                "mime_type": uploaded_file["mime_type"],
+                "source": "gcs",
+                "source_index": index,
+            }
+        )
     for uploaded_file in uploaded_files:
         data = uploaded_file.getvalue()
         page_items.append(
@@ -139,8 +288,10 @@ def main() -> None:
     st.caption(f"Selected items: {len(page_items)} / 10")
     all_items_valid = True
     document_data = []
-    if len(page_items) > 10:
-        st.error("Please select no more than 10 PDF or image items in total.")
+    if len(page_items) > MAX_UPLOAD_ITEMS:
+        st.error(
+            f"Please select no more than {MAX_UPLOAD_ITEMS} PDF or image items in total."
+        )
         all_items_valid = False
     else:
         preview_columns = st.columns(min(len(page_items), 3)) if page_items else []
@@ -168,7 +319,11 @@ def main() -> None:
                     continue
             document_data.append((page["data"], page["mime_type"]))
 
-            if page["source"] == "camera":
+            if page["source"] == "gcs":
+                if st.button("Remove", key=f"remove_gcs_{index}"):
+                    del st.session_state["gcs_uploaded_files"][page["source_index"]]
+                    st.rerun()
+            elif page["source"] == "camera":
                 if st.button("Remove", key=f"remove_{index}"):
                     del st.session_state["camera_pages"][
                         index - len(uploaded_files)
@@ -179,7 +334,11 @@ def main() -> None:
         "Summarize PDF/pages in Hindi",
         type="primary",
         use_container_width=True,
-        disabled=not document_data or len(page_items) > 10 or not all_items_valid,
+        disabled=(
+            not document_data
+            or len(page_items) > MAX_UPLOAD_ITEMS
+            or not all_items_valid
+        ),
     ):
         with st.spinner("Analyzing book pages and generating Hindi summary..."):
             try:

@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+      body {
+        color: #1f2937;
+        font: 14px sans-serif;
+        margin: 0;
+      }
+
+      .uploader {
+        align-items: center;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.6rem;
+      }
+
+      input,
+      button {
+        font: inherit;
+        min-height: 2.5rem;
+      }
+
+      button {
+        background: #f97316;
+        border: 0;
+        border-radius: 0.4rem;
+        color: white;
+        cursor: pointer;
+        padding: 0.55rem 0.9rem;
+      }
+
+      button:disabled,
+      input:disabled {
+        cursor: not-allowed;
+        opacity: 0.55;
+      }
+
+      #status {
+        margin: 0.6rem 0 0;
+        overflow-wrap: anywhere;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="uploader">
+      <input
+        id="file"
+        type="file"
+        accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+      >
+      <button id="upload" type="button">Upload directly</button>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <script>
+      const fileInput = document.getElementById("file");
+      const uploadButton = document.getElementById("upload");
+      const statusText = document.getElementById("status");
+      let selectedFile = null;
+      let requestId = null;
+      let activeUploadId = null;
+      let disabled = false;
+
+      function sendValue(value) {
+        window.parent.postMessage(
+          {
+            isStreamlitMessage: true,
+            type: "streamlit:setComponentValue",
+            value,
+            dataType: "json",
+          },
+          "*"
+        );
+      }
+
+      function sendHeight() {
+        window.parent.postMessage(
+          {
+            isStreamlitMessage: true,
+            type: "streamlit:setFrameHeight",
+            height: document.body.scrollHeight,
+          },
+          "*"
+        );
+      }
+
+      function createId() {
+        return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      }
+
+      function setStatus(message) {
+        statusText.textContent = message || "";
+        sendHeight();
+      }
+
+      async function uploadToCloud(ticket, file) {
+        activeUploadId = ticket.upload_id;
+        uploadButton.disabled = true;
+        fileInput.disabled = true;
+        setStatus("Uploading directly to secure cloud storage...");
+
+        try {
+          const form = new FormData();
+          for (const [name, value] of Object.entries(ticket.fields)) {
+            form.append(name, value);
+          }
+          form.append("file", file, file.name);
+
+          const response = await fetch(ticket.url, {
+            method: "POST",
+            body: form,
+          });
+          if (!response.ok) {
+            throw new Error(`Cloud storage returned HTTP ${response.status}.`);
+          }
+
+          sendValue({
+            action: "upload_complete",
+            event_id: createId(),
+            request_id: ticket.request_id,
+            upload_id: ticket.upload_id,
+          });
+          selectedFile = null;
+          requestId = null;
+          activeUploadId = null;
+          fileInput.value = "";
+          setStatus("Upload complete.");
+        } catch (error) {
+          sendValue({
+            action: "upload_failed",
+            event_id: createId(),
+            request_id: ticket.request_id,
+            upload_id: ticket.upload_id,
+            message: String(error.message || error).slice(0, 300),
+          });
+          activeUploadId = null;
+          uploadButton.disabled = disabled;
+          fileInput.disabled = disabled;
+          setStatus(`Upload failed: ${String(error.message || error).slice(0, 300)}`);
+        }
+      }
+
+      fileInput.addEventListener("change", () => {
+        selectedFile = fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+        requestId = null;
+        activeUploadId = null;
+        setStatus(selectedFile ? `${selectedFile.name} selected.` : "");
+      });
+
+      uploadButton.addEventListener("click", () => {
+        if (!selectedFile || disabled || activeUploadId) {
+          return;
+        }
+        if (selectedFile.size < 1 || selectedFile.size > 20 * 1024 * 1024) {
+          setStatus("Choose a file between 1 byte and 20 MB.");
+          return;
+        }
+
+        requestId = createId();
+        setStatus("Preparing secure upload...");
+        sendValue({
+          action: "request_upload",
+          event_id: createId(),
+          request_id: requestId,
+          name: selectedFile.name,
+          content_type: selectedFile.type,
+          size: selectedFile.size,
+        });
+      });
+
+      window.addEventListener("message", (event) => {
+        if (event.source !== window.parent || !event.data) {
+          return;
+        }
+        if (event.data.type === "streamlit:render") {
+          const args = event.data.args || {};
+          disabled = Boolean(args.disabled);
+          fileInput.disabled = disabled;
+          uploadButton.disabled = disabled || Boolean(activeUploadId);
+          const ticket = args.ticket;
+
+          if (
+            ticket &&
+            selectedFile &&
+            requestId === ticket.request_id &&
+            activeUploadId !== ticket.upload_id
+          ) {
+            uploadToCloud(ticket, selectedFile);
+          } else if (args.status) {
+            setStatus(args.status);
+          }
+          sendHeight();
+        }
+      });
+
+      window.parent.postMessage(
+        {
+          isStreamlitMessage: true,
+          type: "streamlit:componentReady",
+          apiVersion: 1,
+        },
+        "*"
+      );
+      sendHeight();
+    </script>
+  </body>
+</html>
