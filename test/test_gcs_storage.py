@@ -4,6 +4,7 @@ from app.gcs_storage import (
     MAX_UPLOAD_BYTES,
     create_upload_ticket,
     normalize_upload_content_type,
+    parse_service_account_info,
     verify_upload_pin,
 )
 
@@ -47,6 +48,18 @@ class GCSUploadTests(unittest.TestCase):
     def test_upload_pin_is_compared_without_timing_shortcuts(self):
         self.assertTrue(verify_upload_pin("a" * 32, "a" * 32))
         self.assertFalse(verify_upload_pin("wrong", "a" * 32))
+
+    def test_accepts_toml_service_account_table(self):
+        info = {"type": "service_account", "project_id": "test-project"}
+        self.assertEqual(parse_service_account_info(info), info)
+
+    def test_accepts_json_service_account_string(self):
+        self.assertEqual(
+            parse_service_account_info(
+                '{"type":"service_account","project_id":"test-project"}'
+            ),
+            {"type": "service_account", "project_id": "test-project"},
+        )
 
     def test_signed_post_policy_limits_size_and_sanitizes_filename(self):
         bucket = FakeBucket()

@@ -1,6 +1,7 @@
-import json
 import hmac
+import json
 import re
+from collections.abc import Mapping as MappingABC
 from datetime import timedelta
 from typing import Any, Mapping, Tuple
 from uuid import uuid4
@@ -47,31 +48,43 @@ def verify_upload_pin(candidate: str, expected: str) -> bool:
     return isinstance(candidate, str) and hmac.compare_digest(candidate, expected)
 
 
-def get_gcs_bucket(secrets: Mapping[str, Any]) -> Any:
-    try:
-        bucket_name = str(secrets["GCS_BUCKET_NAME"]).strip()
-        service_account_json = str(secrets["GCS_SERVICE_ACCOUNT_JSON"])
-    except (KeyError, FileNotFoundError) as exc:
+def parse_service_account_info(secret_value: Any) -> dict[str, Any]:
+    if isinstance(secret_value, MappingABC):
+        service_account_info = dict(secret_value)
+    elif isinstance(secret_value, str):
+        try:
+            service_account_info = json.loads(secret_value)
+        except json.JSONDecodeError as exc:
+            raise GCSConfigurationError(
+                "GCS_SERVICE_ACCOUNT_JSON must be a TOML table or valid JSON string."
+            ) from exc
+    else:
         raise GCSConfigurationError(
-            "Set GCS_BUCKET_NAME and GCS_SERVICE_ACCOUNT_JSON in Streamlit Secrets."
-        ) from exc
-
-    if not bucket_name or not service_account_json:
-        raise GCSConfigurationError(
-            "Set GCS_BUCKET_NAME and GCS_SERVICE_ACCOUNT_JSON in Streamlit Secrets."
+            "GCS_SERVICE_ACCOUNT_JSON must be a TOML table or valid JSON string."
         )
-
-    try:
-        service_account_info = json.loads(service_account_json)
-    except json.JSONDecodeError as exc:
-        raise GCSConfigurationError(
-            "GCS_SERVICE_ACCOUNT_JSON must contain the service-account JSON file contents."
-        ) from exc
 
     if not isinstance(service_account_info, dict):
         raise GCSConfigurationError(
             "GCS_SERVICE_ACCOUNT_JSON must contain a service-account JSON object."
         )
+    return service_account_info
+
+
+def get_gcs_bucket(secrets: Mapping[str, Any]) -> Any:
+    try:
+        bucket_name = str(secrets["GCS_BUCKET_NAME"]).strip()
+        service_account_secret = secrets["GCS_SERVICE_ACCOUNT_JSON"]
+    except (KeyError, FileNotFoundError) as exc:
+        raise GCSConfigurationError(
+            "Set GCS_BUCKET_NAME and GCS_SERVICE_ACCOUNT_JSON in Streamlit Secrets."
+        ) from exc
+
+    if not bucket_name:
+        raise GCSConfigurationError(
+            "Set GCS_BUCKET_NAME and GCS_SERVICE_ACCOUNT_JSON in Streamlit Secrets."
+        )
+
+    service_account_info = parse_service_account_info(service_account_secret)
 
     from google.cloud import storage
     from google.oauth2 import service_account

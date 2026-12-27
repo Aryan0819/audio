@@ -26,25 +26,34 @@ which can work around networks that interrupt Streamlit's upload request.
    ```toml
    GCS_BUCKET_NAME = "your-private-bucket"
    GCS_UPLOAD_PIN = "a-random-secret-at-least-32-characters-long"
-   GCS_SERVICE_ACCOUNT_JSON = '''{"type":"service_account", ...}'''
+
+   [GCS_SERVICE_ACCOUNT_JSON]
+   type = "service_account"
+   project_id = "your-project-id"
+   private_key_id = "your-key-id"
+   private_key = """-----BEGIN PRIVATE KEY-----
+   replace-with-the-service-account-private-key
+   -----END PRIVATE KEY-----
+   """
+   client_email = "uploader@your-project-id.iam.gserviceaccount.com"
+   client_id = "your-client-id"
+   auth_uri = "https://accounts.google.com/o/oauth2/auth"
+   token_uri = "https://oauth2.googleapis.com/token"
    ```
 
-   Generate a unique, random PIN of at least 32 characters. Put the complete
-   downloaded service-account JSON in the triple-quoted value. Never commit
-   these secrets or paste them into source code.
-4. Configure the bucket's CORS policy to allow `POST` requests from
-   `https://kvdtpacuoysx8ekwbn8vwe.streamlit.app`:
+   Copy all fields from the downloaded service-account JSON into the table.
+   Generate a unique, random PIN of at least 32 characters. The app also
+   accepts the complete JSON file as a triple-quoted
+   `GCS_SERVICE_ACCOUNT_JSON` string. Never commit these secrets or paste them
+   into source code.
+4. Apply the repository's CORS file to your bucket:
 
-   ```json
-   [
-     {
-       "origin": ["https://kvdtpacuoysx8ekwbn8vwe.streamlit.app"],
-       "method": ["POST"],
-       "responseHeader": ["Content-Type"],
-       "maxAgeSeconds": 3600
-     }
-   ]
+   ```powershell
+   gcloud storage buckets update gs://YOUR_BUCKET_NAME --cors-file=cors.json
    ```
+
+   The CORS file allows only the app's `POST` upload request. Replace
+   `YOUR_BUCKET_NAME` with the value of `GCS_BUCKET_NAME`.
 5. Add a bucket lifecycle rule to delete objects under `temporary/` after one
    day. Successfully processed uploads are deleted by the app; the lifecycle
    rule cleans up uploads abandoned before processing.
