@@ -58,7 +58,7 @@ def summarize_images_in_hindi(
         )
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[
             *(types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
               for image_bytes, mime_type in images),
@@ -101,7 +101,7 @@ def summarize_documents_in_hindi(
         )
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[
             *(types.Part.from_bytes(data=data, mime_type=mime_type)
               for data, mime_type in documents),
