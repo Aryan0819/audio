@@ -3,5 +3,5 @@ base = "dark"
 primaryColor = "#f97316"
 
 [server]
-maxUploadSize = 10
+maxUploadSize = 20
 headless = true

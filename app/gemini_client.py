@@ -8,11 +8,19 @@ from google.genai import types
 from app.audio_utils import ensure_wav_bytes
 
 
-def _get_client(api_key: Optional[str] = None) -> genai.Client:
+def _get_client(
+    api_key: Optional[str] = None,
+    api_version: Optional[str] = None,
+) -> genai.Client:
     resolved_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
     if not resolved_key:
         raise RuntimeError(
             "GEMINI_API_KEY is missing. Add it to Streamlit Secrets or your local .env file."
+        )
+    if api_version:
+        return genai.Client(
+            api_key=resolved_key,
+            http_options=types.HttpOptions(api_version=api_version),
         )
     return genai.Client(api_key=resolved_key)
 
@@ -46,9 +54,10 @@ def summarize_images_in_hindi(
 
     if length == "detailed":
         prompt = (
-            "ये पुस्तक के पृष्ठ हैं। सभी पृष्ठों का छपा हुआ पाठ ध्यान से पढ़ें और दिए गए क्रम में "
-            "उनके मुख्य विचारों का संयुक्त, विस्तृत और स्पष्ट सारांश हिंदी (देवनागरी) में लिखें। "
-            "महत्वपूर्ण तथ्य और उदाहरण शामिल करें। अस्पष्ट पाठ के बारे में अनुमान न लगाएं।"
+            "ये पुस्तक के पृष्ठ हैं। हर पृष्ठ का छपा हुआ पाठ ध्यान से पढ़ें और दिए गए क्रम में "
+            "हर पृष्ठ के लिए अलग से 1 से 3 संक्षिप्त पंक्तियों में मुख्य विचारों का सारांश "
+            "हिंदी (देवनागरी) में लिखें। पृष्ठों को क्रमांक सहित दिखाएं। महत्वपूर्ण तथ्य शामिल "
+            "करें और अस्पष्ट पाठ के बारे में अनुमान न लगाएं।"
         )
     else:
         prompt = (
@@ -58,10 +67,54 @@ def summarize_images_in_hindi(
         )
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[
             *(types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
               for image_bytes, mime_type in images),
+            prompt,
+        ],
+    )
+
+    summary = (response.text or "").strip()
+    if not summary:
+        raise RuntimeError("Gemini returned an empty Hindi summary.")
+    return summary
+
+
+def summarize_documents_in_hindi(
+    documents: Sequence[Tuple[bytes, str]],
+    length: str = "concise",
+    api_key: Optional[str] = None,
+) -> str:
+    """Summarize uploaded images and PDF documents together in Devanagari Hindi."""
+    if not documents:
+        raise ValueError("At least one image or PDF is required.")
+    if len(documents) > 10:
+        raise ValueError("You can summarize up to 10 items at a time.")
+
+    client = _get_client(api_key)
+
+    if length == "detailed":
+        prompt = (
+            "ये सामग्री पुस्तक के पृष्ठों और PDF दस्तावेज़ों में दी गई है। हर PDF के "
+            "अंदरूनी पृष्ठों सहित सभी पृष्ठों का पाठ ध्यान से पढ़ें। दिए गए क्रम में हर "
+            "पृष्ठ के लिए अलग से 1 से 3 संक्षिप्त पंक्तियों में मुख्य विचारों का सारांश "
+            "हिंदी (देवनागरी) में लिखें और पृष्ठ क्रमांक दिखाएं। महत्वपूर्ण तथ्य शामिल करें; "
+            "अस्पष्ट पाठ के बारे में अनुमान न लगाएं।"
+        )
+    else:
+        prompt = (
+            "ये सामग्री पुस्तक के पृष्ठों और PDF दस्तावेज़ों में दी गई है। "
+            "सभी PDF और पृष्ठों का पाठ पढ़ें और मुख्य विचारों का संयुक्त, "
+            "संक्षिप्त सारांश 2 से 4 वाक्यों में हिंदी (देवनागरी) में लिखें। "
+            "अस्पष्ट पाठ के बारे में अनुमान न लगाएं।"
+        )
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=[
+            *(types.Part.from_bytes(data=data, mime_type=mime_type)
+              for data, mime_type in documents),
             prompt,
         ],
     )
@@ -82,7 +135,7 @@ def synthesize_hindi_wav(
     if not cleaned:
         raise ValueError("Hindi summary text cannot be empty.")
 
-    client = _get_client(api_key)
+    client = _get_client(api_key, api_version="v1beta")
 
     response = client.models.generate_content(
         model="gemini-2.5-flash-preview-tts",

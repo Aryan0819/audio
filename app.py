@@ -6,7 +6,8 @@ import streamlit as st
 from dotenv import load_dotenv
 from PIL import Image
 
-from app.gemini_client import summarize_images_in_hindi, synthesize_hindi_wav
+from app.gemini_client import summarize_documents_in_hindi, synthesize_hindi_wav
+from app.upload_utils import get_upload_mime_type, has_pdf_header
 
 load_dotenv()
 
@@ -42,7 +43,7 @@ def main() -> None:
 
     st.title("ChitraVani")
     st.caption(
-        "Add up to 10 book pages from your gallery or camera for a Hindi summary, "
+        "Add up to 10 PDF documents or book pages from your gallery or camera for a Hindi summary, "
         "then play or download the Hindi audio."
     )
 
@@ -67,10 +68,10 @@ def main() -> None:
     gallery_tab, camera_tab = st.tabs(["Gallery", "Camera"])
     with gallery_tab:
         uploaded_files = st.file_uploader(
-            "Choose book-page images",
-            type=["png", "jpg", "jpeg", "webp"],
+            "Choose PDF documents or book-page images",
+            type=["pdf", "png", "jpg", "jpeg", "webp"],
             accept_multiple_files=True,
-            help="Select multiple pages. Each image can be up to 10 MB.",
+            help="Select up to 10 PDF or image files. Each file can be up to 20 MB.",
             key="gallery_upload",
         )
 
@@ -98,17 +99,23 @@ def main() -> None:
                 st.session_state["camera_widget_key"] += 1
                 st.rerun()
 
-    st.caption("Pages are summarized in this order: gallery selections, then camera pages.")
+    st.caption("Items are summarized in this order: gallery selections, then camera pages.")
 
-    page_items = [
-        {
-            "name": uploaded_file.name,
-            "data": uploaded_file.getvalue(),
-            "mime_type": uploaded_file.type or "image/jpeg",
-            "source": "gallery",
-        }
-        for uploaded_file in uploaded_files
-    ]
+    page_items = []
+    for uploaded_file in uploaded_files:
+        data = uploaded_file.getvalue()
+        page_items.append(
+            {
+                "name": uploaded_file.name,
+                "data": data,
+                "mime_type": get_upload_mime_type(
+                    uploaded_file.name,
+                    uploaded_file.type,
+                    data,
+                ),
+                "source": "gallery",
+            }
+        )
     page_items.extend(
         {
             "name": page["name"],
@@ -129,29 +136,37 @@ def main() -> None:
         st.session_state["audio_wav"] = None
         st.session_state["audio_text"] = None
 
-    st.caption(f"Selected pages: {len(page_items)} / 10")
-    all_images_valid = True
-    image_data = []
+    st.caption(f"Selected items: {len(page_items)} / 10")
+    all_items_valid = True
+    document_data = []
     if len(page_items) > 10:
-        st.error("Please select no more than 10 pages in total.")
-        all_images_valid = False
+        st.error("Please select no more than 10 PDF or image items in total.")
+        all_items_valid = False
     else:
         preview_columns = st.columns(min(len(page_items), 3)) if page_items else []
         for index, page in enumerate(page_items):
-            try:
-                with Image.open(io.BytesIO(page["data"])) as image:
-                    image.load()
-                    with preview_columns[index % len(preview_columns)]:
-                        st.image(
-                            image.copy(),
-                            caption=page["name"],
-                            use_container_width=True,
-                        )
-            except (OSError, ValueError) as exc:
-                st.error(f"Could not read {page['name']}: {exc}")
-                all_images_valid = False
-                continue
-            image_data.append((page["data"], page["mime_type"]))
+            if page["mime_type"] == "application/pdf":
+                if not has_pdf_header(page["data"]):
+                    st.error(f"Could not read {page['name']}: invalid PDF file.")
+                    all_items_valid = False
+                    continue
+                with preview_columns[index % len(preview_columns)]:
+                    st.info(f"PDF document\n\n{page['name']}")
+            else:
+                try:
+                    with Image.open(io.BytesIO(page["data"])) as image:
+                        image.load()
+                        with preview_columns[index % len(preview_columns)]:
+                            st.image(
+                                image.copy(),
+                                caption=page["name"],
+                                use_container_width=True,
+                            )
+                except (OSError, ValueError) as exc:
+                    st.error(f"Could not read {page['name']}: {exc}")
+                    all_items_valid = False
+                    continue
+            document_data.append((page["data"], page["mime_type"]))
 
             if page["source"] == "camera":
                 if st.button("Remove", key=f"remove_{index}"):
@@ -161,15 +176,15 @@ def main() -> None:
                     st.rerun()
 
     if st.button(
-        "Summarize pages in Hindi",
+        "Summarize PDF/pages in Hindi",
         type="primary",
         use_container_width=True,
-        disabled=not image_data or len(page_items) > 10 or not all_images_valid,
+        disabled=not document_data or len(page_items) > 10 or not all_items_valid,
     ):
         with st.spinner("Analyzing book pages and generating Hindi summary..."):
             try:
-                summary = summarize_images_in_hindi(
-                    images=image_data,
+                summary = summarize_documents_in_hindi(
+                    documents=document_data,
                     length=summary_length,
                     api_key=api_key,
                 )

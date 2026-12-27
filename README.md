@@ -1,7 +1,7 @@
 # ChitraVani
 
-ChitraVani creates a Hindi summary from up to 10 uploaded images and turns the
-summary into playable, downloadable WAV audio.
+ChitraVani creates a Hindi summary from up to 10 uploaded PDF documents or
+images and turns the summary into playable, downloadable WAV audio.
 
 ## Run locally
 
@@ -9,5 +9,5 @@ summary into playable, downloadable WAV audio.
 2. Set `GEMINI_API_KEY` in a `.env` file.
 3. Run `streamlit run app.py`.
 
-Each image can be up to 10 MB. Review or edit the Hindi summary before
+Each PDF or image can be up to 20 MB. Review or edit the Hindi summary before
 generating its audio.
